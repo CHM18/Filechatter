@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 from pathlib import Path
 import re
@@ -22,6 +23,31 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def wrapped_pdf_bytes(path: Path) -> bytes | None:
+    with path.open("rb") as stream:
+        if stream.read(4) != b"\x00\x00\x00\xf1":
+            return None
+        stream.seek(0, 2)
+        size = stream.tell()
+        stream.seek(4)
+        header = stream.read(12)
+        if len(header) != 12:
+            raise ValueError(f"Truncated PDF container header: {path}")
+        outer_size = int.from_bytes(header[:4], "little")
+        filename_size = int.from_bytes(header[8:12], "little")
+        if outer_size != size - 8 or header[4:8] != b"\x00\x00\x00\xf2" or filename_size > size - 24:
+            raise ValueError(f"Invalid PDF container header: {path}")
+        stream.seek(filename_size, 1)
+        payload_header = stream.read(8)
+        if (len(payload_header) != 8 or payload_header[:4] != b"\x00\x00\x00\xf3"
+                or int.from_bytes(payload_header[4:], "little") != size - stream.tell()):
+            raise ValueError(f"Invalid PDF container payload: {path}")
+        payload = stream.read()
+        if not payload.startswith(b"%PDF-"):
+            raise ValueError(f"PDF container payload is not a PDF: {path}")
+        return payload
+
+
 class _PageWarnings(logging.Filter):
     def __init__(self) -> None:
         super().__init__()
@@ -37,7 +63,8 @@ class _PageWarnings(logging.Filter):
 def read_pdf_units(path: Path) -> list[dict[str, Any]]:
     from pypdf import PdfReader
 
-    reader = PdfReader(str(path))
+    payload = wrapped_pdf_bytes(path)
+    reader = PdfReader(io.BytesIO(payload) if payload is not None else str(path))
     if reader.is_encrypted and not reader.decrypt(""):
         raise ValueError(f"Encrypted PDF requires a password: {path}")
     units = []

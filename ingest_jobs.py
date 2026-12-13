@@ -2,9 +2,8 @@
 
 Extracted from rag_mcp_server.py when the MCP server became a thin proxy.
 Jobs now always run inside the single long-lived FastAPI server process, so
-the old MCP-timeout batching (pause after 45s, resume on next call) is gone:
-a job simply runs to completion in its worker thread. Concurrent job
-requests are queued FIFO instead of being rejected.
+the old MCP-timeout batching (pause after 45s, resume on next call) is gone.
+Jobs can be stopped between files, and concurrent requests are queued FIFO.
 """
 from __future__ import annotations
 
@@ -119,6 +118,23 @@ class IngestJobManager:
                 raise ValueError(f"Unknown ingest job: {target_job_id}")
             return self.snapshot(job)
 
+    def stop_job(self, job_id: str) -> dict[str, Any]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise ValueError(f"Unknown ingest job: {job_id}")
+            if job.status == "queued" and job_id != self._active_job_id:
+                self._queue.remove(job_id)
+                job.status = "cancelled"
+                job.finished_at = time()
+                message = "Queued ingest job cancelled."
+            elif job.status in {"queued", "running", "stopping"}:
+                job.status = "stopping"
+                message = "Stop requested; the current file or discovery will finish first."
+            else:
+                message = f"Ingest job is already {job.status}."
+            return {**self.snapshot(job), "message": message}
+
     def get_job(self, job_id: str) -> IngestJob | None:
         with self._lock:
             return self._jobs.get(job_id)
@@ -193,7 +209,8 @@ class IngestJobManager:
     def _run(self, job_id: str) -> None:
         job = self._jobs[job_id]
         with self._lock:
-            job.status = "running"
+            if job.status != "stopping":
+                job.status = "running"
 
         log_path = self.trace_log_path(job_id)
         start_time = time()
@@ -201,18 +218,22 @@ class IngestJobManager:
             fh.write(f"JOB STARTED: {job_id} | discovering files... | collection={job.collection_name} | ts={start_time}\n")
 
         try:
-            files = discover_documents(Path(job.path), recursive=job.recursive)
+            with self._lock:
+                stopping = job.status == "stopping"
+            files = [] if stopping else discover_documents(Path(job.path), recursive=job.recursive)
             with self._lock:
                 job.total_files = len(files)
             with open(log_path, "a", encoding="utf-8") as fh:
                 fh.write(f"DISCOVERED: {len(files)} files\n")
 
             explicit_entry = None
-            if job.collection_name != "all":
+            if not stopping and job.collection_name != "all":
                 explicit_entry = self.collections.ensure(job.collection_name)
 
             for index, file_path in enumerate(files):
                 with self._lock:
+                    if job.status == "stopping":
+                        break
                     job.current_file = str(file_path)
 
                 try:
@@ -309,10 +330,13 @@ class IngestJobManager:
                         fh.write(f"ERROR: {error_message}\n")
 
             with self._lock:
-                job.status = "completed"
+                job.status = "cancelled" if job.status == "stopping" else "completed"
+                job.current_file = None
+                job.finished_at = time()
+                final_status = job.status
             with open(log_path, "a", encoding="utf-8") as fh:
                 fh.write(
-                    f"JOB COMPLETED: {job_id} | ok={job.succeeded_files} failed={job.failed_files} "
+                    f"JOB {final_status.upper()}: {job_id} | ok={job.succeeded_files} failed={job.failed_files} "
                     f"skipped={job.skipped_files} skipped_by_type={job.skipped_by_type} "
                     f"skipped_unchanged={job.skipped_unchanged} "
                     f"| elapsed={time() - start_time:.1f}s\n"

@@ -33,7 +33,7 @@ def main():
         
         print(f"[{progress}%] Processed: {processed}/{total} | Success: {succeeded} | Failed: {failed} | Skipped: {skipped}")
         
-        if status["status"] in ("completed", "failed"):
+        if status["status"] in ("completed", "failed", "cancelled"):
             print(f"\nJob status: {status['status']}")
             break
         

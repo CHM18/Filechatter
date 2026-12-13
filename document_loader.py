@@ -38,6 +38,7 @@ import requests
 import config
 from structured_extraction import (
     EXTRACTION_VERSION, companion_paths, file_sha256, read_pdf_units, replace_pdf_body, render_units,
+    wrapped_pdf_bytes,
 )
 from exif_keywords import capture_datetime, derive_exif_keywords, gps_position, locate
 from xmp_iptc import dedupe_keywords, deduplicate_against, extract_xmp_iptc, normalize
@@ -215,7 +216,8 @@ def _read_pdf_with_ocr(path: Path, text_pages: list[str]) -> tuple[str, dict[str
     ocr_pages = 0
     ocr_image_count = 0
     page_results: list[dict[str, Any]] = []
-    document = fitz.open(str(path))
+    payload = wrapped_pdf_bytes(path)
+    document = fitz.open(stream=payload, filetype="pdf") if payload is not None else fitz.open(str(path))
     try:
         for index, page in enumerate(document):
             seen_image_hashes: set[str] = set()
@@ -1182,6 +1184,8 @@ def load_document(path: Path, *, ocr_enabled: bool = False) -> LoadedDocument:
         if not units or failed:
             locations = ", ".join(str(unit.get("source_location") or f"PDF page {unit['page']}")
                                   for unit in failed)
+            if not units and extra_metadata.get("pdf_extraction_error"):
+                locations = extra_metadata["pdf_extraction_error"]
             raise ValueError(f"Document contains unassessed/failed text units: {resolved_path}: {locations}")
         extra_metadata["extraction_warnings"] = [
             {"page": unit.get("page"), "message": warning}

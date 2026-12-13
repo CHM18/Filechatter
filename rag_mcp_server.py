@@ -150,11 +150,16 @@ def ingest_file(path: str, collection_name: str = "all") -> Any:
 def start_ingest_directory(path: str, recursive: bool = True, collection_name: str = "all") -> Any:
     """Start indexing a directory in the background and return a job id for progress polling.
 
-    Poll get_ingest_status(job_id) until status becomes 'completed' or 'failed'."""
+    Poll get_ingest_status(job_id) until status becomes 'completed', 'failed', or 'cancelled'."""
     return _call(
         "start_ingest_directory",
         {"path": path, "recursive": recursive, "collection_name": collection_name},
     )
+
+
+def stop_ingest_directory(job_id: str) -> Any:
+    """Stop a queued job or request a running job to stop after its current file or discovery."""
+    return _call("stop_ingest_directory", {"job_id": job_id})
 
 
 def get_ingest_status(job_id: str = "") -> Any:
@@ -192,6 +197,7 @@ ALL_TOOLS = {
     "get_document_support": get_document_support,
     "ingest_file": ingest_file,
     "start_ingest_directory": start_ingest_directory,
+    "stop_ingest_directory": stop_ingest_directory,
     "get_ingest_status": get_ingest_status,
     "get_ingest_log": get_ingest_log,
     "clear_index": clear_index,

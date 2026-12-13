@@ -38,6 +38,7 @@ class TestResolveSimpleMode:
         set_permissions(groups={"write": "deny"})
         assert permissions.resolve("ingest_file") == "deny"
         assert permissions.resolve("start_ingest_directory") == "deny"
+        assert permissions.resolve("stop_ingest_directory") == "deny"
         assert permissions.resolve("clear_index") == "deny"
         # Reads unaffected.
         assert permissions.resolve("search_documents") == "allow"
@@ -70,8 +71,9 @@ class TestVisibility:
 
     def test_all_visible_by_default(self, data_env):
         names = permissions.visible_tool_names()
-        assert len(names) == 11
-        assert {"search_documents", "list_sources", "ingest_file", "start_ingest_directory", "clear_index"}.issubset(names)
+        assert len(names) == 12
+        assert {"search_documents", "list_sources", "ingest_file", "start_ingest_directory",
+                "stop_ingest_directory", "clear_index"}.issubset(names)
 
     def test_unknown_tool_raises(self, data_env):
         with pytest.raises(KeyError):

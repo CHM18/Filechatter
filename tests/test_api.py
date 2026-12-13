@@ -568,11 +568,20 @@ class TestToolsApi:
     def test_list_tools(self, client):
         payload = client.get("/tools").json()
         tools = {tool["name"]: tool for tool in payload["tools"]}
-        assert len(tools) == 11
+        assert len(tools) == 12
         assert tools["search_documents"]["access"] == "read"
         assert tools["read_document"]["access"] == "read"
         assert tools["clear_index"]["access"] == "write"
         assert tools["ingest_file"]["params_schema"]["required"] == ["path"]
+        assert tools["stop_ingest_directory"]["params_schema"]["required"] == ["job_id"]
+
+    def test_stop_ingest_tool_checks_permissions_and_job_id(self, client):
+        response = client.post("/tools/stop_ingest_directory", json={"arguments": {"job_id": "missing"}})
+        assert response.status_code == 400
+        assert "Unknown ingest job" in response.json()["detail"]
+        client.put("/settings", json={"changes": {"permissions": {"groups": {"ingest_tools": "deny"}}}})
+        response = client.post("/tools/stop_ingest_directory", json={"arguments": {"job_id": "missing"}})
+        assert response.status_code == 403
 
     def test_execute_search(self, client):
         response = client.post(

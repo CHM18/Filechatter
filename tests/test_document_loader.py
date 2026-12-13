@@ -14,6 +14,13 @@ def write(tmp_path, name, text):
     return path
 
 
+def wrap_pdf(pdf: bytes, filename: bytes = b"original.pdf") -> bytes:
+    filename_field = b"\x00\x00\x00\xf2" + len(filename).to_bytes(4, "little") + filename
+    pdf_field = b"\x00\x00\x00\xf3" + len(pdf).to_bytes(4, "little") + pdf
+    body = filename_field + pdf_field
+    return b"\x00\x00\x00\xf1" + len(body).to_bytes(4, "little") + body
+
+
 class TestTextLikeReaders:
     @pytest.mark.parametrize("name", ["notes.md", "script.py", "data.csv", "config.yaml", "page.xml"])
     def test_reads_as_text(self, tmp_path, name):
@@ -515,6 +522,56 @@ class TestOCR:
             document.save(str(path))
         finally:
             document.close()
+
+    @pytest.mark.parametrize("ocr_enabled", [False, True])
+    def test_wrapped_pdf_preserves_text_and_original_source(self, tmp_path, monkeypatch, ocr_enabled):
+        import hashlib
+
+        path = tmp_path / "wrapped.pdf"
+        self._make_pdf_with_text(path, "This document has a usable PDF text layer.")
+        wrapped = wrap_pdf(path.read_bytes(), b"a" * 1100)
+        path.write_bytes(wrapped)
+        monkeypatch.setattr(dl, "is_ocr_available", lambda: True)
+
+        loaded = dl.load_document(path, ocr_enabled=ocr_enabled)
+
+        assert "This document has a usable PDF text layer." in loaded.content
+        assert loaded.pdf_pages[0]["page"] == 1
+        assert loaded.metadata["source_sha256"] == hashlib.sha256(wrapped).hexdigest()
+        assert path.read_bytes() == wrapped
+
+    def test_wrapped_scanned_pdf_uses_ocr(self, tmp_path, monkeypatch):
+        import fitz
+
+        path = tmp_path / "wrapped-scan.pdf"
+        document = fitz.open()
+        try:
+            document.new_page()
+            document.save(str(path))
+        finally:
+            document.close()
+        path.write_bytes(wrap_pdf(path.read_bytes(), b"a" * 1100))
+        monkeypatch.setattr(dl, "is_ocr_available", lambda: True)
+        monkeypatch.setattr(dl, "_ocr_image_bytes", lambda _data: "OCR recovered scanned text")
+
+        loaded = dl.load_document(path, ocr_enabled=True)
+
+        assert "OCR recovered scanned text" in loaded.content
+        assert loaded.metadata["ocr_used"] is True
+        assert loaded.pdf_pages[0]["page"] == 1
+
+    @pytest.mark.parametrize("damage", ["length", "payload"])
+    def test_invalid_pdf_container_reports_error(self, tmp_path, damage):
+        path = tmp_path / "invalid.pdf"
+        wrapped = bytearray(wrap_pdf(b"%PDF-1.6\n"))
+        if damage == "length":
+            wrapped[4] ^= 1
+        else:
+            wrapped[-9] = ord("X")
+        path.write_bytes(wrapped)
+
+        with pytest.raises(ValueError, match="PDF container"):
+            dl.load_document(path)
 
     def test_scanned_pdf_triggers_ocr_fallback(self, tmp_path, monkeypatch):
         path = tmp_path / "scan.pdf"

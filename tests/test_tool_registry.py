@@ -1,6 +1,7 @@
 """Unit tests for the shared tool registry (search, ingest, clear, jobs)."""
 from __future__ import annotations
 
+from threading import Event
 from time import sleep, time
 
 import pytest
@@ -15,7 +16,7 @@ def wait_for_job(job_id: str, timeout: float = 15.0) -> dict:
     deadline = time() + timeout
     while time() < deadline:
         status = tool_registry.execute("get_ingest_status", {"job_id": job_id})
-        if status["status"] in {"completed", "failed"}:
+        if status["status"] in {"completed", "failed", "cancelled"}:
             return status
         sleep(0.05)
     raise AssertionError(f"Ingest job {job_id} did not finish within {timeout}s")
@@ -33,6 +34,7 @@ class TestRegistry:
             "get_ingest_log",
             "ingest_file",
             "start_ingest_directory",
+            "stop_ingest_directory",
             "clear_index",
             "create_collection",
             "delete_collection",
@@ -40,7 +42,7 @@ class TestRegistry:
         read_tools = {name for name, spec in specs.items() if spec.access == "read"}
         write_tools = {name for name, spec in specs.items() if spec.access == "write"}
         assert write_tools == {
-            "ingest_file", "start_ingest_directory", "clear_index",
+            "ingest_file", "start_ingest_directory", "stop_ingest_directory", "clear_index",
             "create_collection", "delete_collection",
         }
         assert read_tools == set(specs) - write_tools
@@ -281,6 +283,96 @@ class TestIngestFile:
 
 
 class TestDirectoryIngest:
+    def test_stop_running_and_queued_jobs_preserves_completed_file_and_runs_next(self, data_env, tmp_path, monkeypatch):
+        source_dir = tmp_path / "source"
+        source_dir.mkdir()
+        first = source_dir / "a.txt"
+        first.write_text("first document", encoding="utf-8")
+        second = source_dir / "b.txt"
+        second.write_text("second document", encoding="utf-8")
+        next_dir = tmp_path / "next"
+        next_dir.mkdir()
+        (next_dir / "next.txt").write_text("next job", encoding="utf-8")
+        entered, release = Event(), Event()
+        original_loader = ingest_jobs.load_document
+
+        def blocking_loader(path, *, ocr_enabled=False):
+            if path == first:
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("Test did not release the current file")
+            return original_loader(path, ocr_enabled=ocr_enabled)
+
+        monkeypatch.setattr(ingest_jobs, "load_document", blocking_loader)
+        active = tool_registry.start_ingest_directory(str(source_dir), collection_name="test")
+        try:
+            assert entered.wait(10)
+            queued = tool_registry.start_ingest_directory(str(source_dir), collection_name="test")
+            following = tool_registry.start_ingest_directory(str(next_dir), collection_name="test")
+            assert tool_registry.execute("stop_ingest_directory", {"job_id": queued["job_id"]})["status"] == "cancelled"
+            assert tool_registry.execute("stop_ingest_directory", {"job_id": active["job_id"]})["status"] == "stopping"
+            assert tool_registry.get_ingest_status(active["job_id"])["current_file"] == str(first)
+        finally:
+            release.set()
+
+        status = wait_for_job(active["job_id"])
+        next_status = wait_for_job(following["job_id"])
+        assert status["status"] == "cancelled"
+        assert status["processed_files"] == 1
+        assert status["finished_at"] is not None
+        assert next_status["status"] == "completed"
+        assert tool_registry.get_ingest_status(queued["job_id"])["processed_files"] == 0
+        store = runtime.collections().get_store("test")
+        assert store.get_chunks(str(first.resolve()))
+        assert not store.get_chunks(str(second.resolve()))
+        assert "JOB CANCELLED" in tool_registry.get_ingest_log(active["job_id"])["log"]
+        assert tool_registry.stop_ingest_directory(active["job_id"])["status"] == "cancelled"
+
+    def test_stop_during_discovery_does_not_start_a_file(self, data_env, tmp_path, monkeypatch):
+        entered, release = Event(), Event()
+        source = tmp_path / "a.txt"
+        source.write_text("content", encoding="utf-8")
+
+        def blocking_discovery(_path, recursive=True):
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError("Test did not release discovery")
+            return [source]
+
+        monkeypatch.setattr(ingest_jobs, "discover_documents", blocking_discovery)
+        job = tool_registry.start_ingest_directory(str(tmp_path), collection_name="test")
+        try:
+            assert entered.wait(10)
+            assert tool_registry.stop_ingest_directory(job["job_id"])["status"] == "stopping"
+        finally:
+            release.set()
+        status = wait_for_job(job["job_id"])
+        assert status["status"] == "cancelled"
+        assert status["processed_files"] == 0
+        assert status["total_files"] == 1
+
+    def test_stop_before_worker_starts_is_not_overwritten(self, data_env, tmp_path, monkeypatch):
+        manager = runtime.jobs()
+        monkeypatch.setattr(manager, "_spawn", lambda _job_id: None)
+
+        def unexpected_discovery(*_args, **_kwargs):
+            raise AssertionError("A stopped job must not start discovery")
+
+        monkeypatch.setattr(ingest_jobs, "discover_documents", unexpected_discovery)
+        job = manager.start_job(str(tmp_path), recursive=True, collection_name="all")
+        assert manager.stop_job(job["job_id"])["status"] == "stopping"
+
+        manager._run(job["job_id"])
+
+        assert manager.status(job["job_id"])["status"] == "cancelled"
+        assert manager.status(job["job_id"])["processed_files"] == 0
+
+    def test_stop_rejects_missing_or_unknown_job_id(self, data_env):
+        with pytest.raises(ValueError, match="job_id must not be empty"):
+            tool_registry.stop_ingest_directory("")
+        with pytest.raises(ValueError, match="Unknown ingest job"):
+            tool_registry.stop_ingest_directory("missing")
+
     def test_background_job_completes(self, data_env, tmp_path):
         source_dir = tmp_path / "docs"
         source_dir.mkdir()

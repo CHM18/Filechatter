@@ -397,6 +397,12 @@ def start_ingest_directory(path: str, recursive: bool = True, collection_name: s
     )
 
 
+def stop_ingest_directory(job_id: str) -> dict[str, Any]:
+    if not job_id.strip():
+        raise ValueError("job_id must not be empty")
+    return runtime.jobs().stop_job(job_id)
+
+
 def clear_index(confirm: bool = False, collection_name: str = "all", source: str = "") -> dict[str, Any]:
     manager = runtime.collections()
     normalized = manager.normalize_name(collection_name)
@@ -710,6 +716,23 @@ _register(
                 "collection_name": _COLLECTION_PARAM,
             },
             "required": ["path"],
+        },
+    )
+)
+
+_register(
+    ToolSpec(
+        name="stop_ingest_directory",
+        description=(
+            "Stop a directory ingest job by id. Queued jobs are cancelled immediately; running jobs "
+            "finish their current file or discovery before stopping. Poll get_ingest_status until cancelled."
+        ),
+        access=WRITE,
+        handler=stop_ingest_directory,
+        params_schema={
+            "type": "object",
+            "properties": {"job_id": {"type": "string", "description": "Ingest job id to stop."}},
+            "required": ["job_id"],
         },
     )
 )

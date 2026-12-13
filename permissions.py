@@ -38,6 +38,7 @@ TOOL_GROUPS = {
     "get_document_support": READ_TOOLS,
     "ingest_file": INGEST_TOOLS,
     "start_ingest_directory": INGEST_TOOLS,
+    "stop_ingest_directory": INGEST_TOOLS,
     "get_ingest_status": INGEST_TOOLS,
     "get_ingest_log": INGEST_TOOLS,
     "create_collection": COLLECTION_TOOLS,

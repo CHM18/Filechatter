@@ -97,6 +97,34 @@ class TestCall:
 
 
 class TestToolWrappers:
+    def test_ingest_example_stops_polling_cancelled_job(self, monkeypatch, capsys):
+        import test_ingest
+
+        monkeypatch.setattr(test_ingest, "start_ingest_directory", lambda **_kwargs: {
+            "job_id": "job-123", "total_files": 2,
+        })
+        monkeypatch.setattr(test_ingest, "get_ingest_status", lambda **_kwargs: {
+            "status": "cancelled", "processed_files": 1, "total_files": 2,
+        })
+        monkeypatch.setattr(test_ingest, "get_ingest_log", lambda **_kwargs: {"log": "cancelled"})
+
+        def unexpected_sleep(_seconds):
+            raise AssertionError("Cancelled jobs must not be polled again")
+
+        monkeypatch.setattr(test_ingest.time, "sleep", unexpected_sleep)
+        test_ingest.main()
+
+        assert "Job status: cancelled" in capsys.readouterr().out
+
+    def test_stop_ingest_directory_forwards_job_id(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(rag_mcp_server, "_call", lambda name, arguments: calls.append((name, arguments)))
+
+        rag_mcp_server.stop_ingest_directory("job-123")
+
+        assert calls == [("stop_ingest_directory", {"job_id": "job-123"})]
+        assert "stop_ingest_directory" in rag_mcp_server.ALL_TOOLS
+
     def test_ingest_file_uses_long_timeout(self, monkeypatch):
         captured = {}
 

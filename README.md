@@ -84,7 +84,7 @@ Configure the endpoint in the Chat sidebar (provider, base URL, model) and press
 The Databases tab controls which tools the model and MCP hosts may call in three global buckets:
 
 - **Read tools** - `search_documents`, `read_document`, `list_sources`, and `get_document_support`
-- **Ingest tools** - `ingest_file`, `start_ingest_directory`, `get_ingest_status`, and `get_ingest_log`
+- **Ingest tools** - `ingest_file`, `start_ingest_directory`, `stop_ingest_directory`, `get_ingest_status`, and `get_ingest_log`
 - **Collection administration** - `create_collection`, `clear_index`, and `delete_collection`
 
 - **Allow** - the tool runs without confirmation
@@ -187,14 +187,21 @@ After that, LM Studio can use these tools during chat:
 - `get_document_support`
 - `ingest_file`
 - `start_ingest_directory`
+- `stop_ingest_directory`
 - `get_ingest_status`
+- `get_ingest_log`
 - `clear_index`
 
 `ingest_file` and `start_ingest_directory` are version-aware for already indexed files:
 
 - If the same `source` is ingested again with a newer file change timestamp, Filechatter replaces all old chunks for that source.
-- If the incoming file change timestamp is older (or equal), Filechatter keeps the currently indexed version and skips replacement.
+- If the incoming timestamp is older, Filechatter keeps the currently indexed version.
+- If the timestamp is equal, a changed extraction fingerprint can trigger replacement for PDFs, modern Office files and images; otherwise the existing version is kept.
 - Filechatter stores document-level metadata (source path/name, file changed date, and ingest date) so you can audit when a source was last updated in the RAG.
+
+Directory rescans normally extract files before deciding whether to replace their indexed
+versions, so unchanged PDFs can still incur OCR work. Unchanged images analyzed by the
+vision model can be skipped before extraction when `IMAGE_SKIP_ANALYZED` is enabled.
 
 Most read tools accept a specific `collection_name` or `collection_name="all"`. Write tools also accept `collection_name="all"`; in that mode Filechatter auto-routes each file into the matching collection. If you pass a new explicit collection name, Filechatter creates it (registered in `collections.json` with default settings).
 
@@ -202,13 +209,21 @@ If a collection restricts its allowed file types (set in the web UI or via the A
 
 If ingestion fails for a specific file type, call `get_document_support` first. It reports which formats are currently ingest-ready and which optional dependencies are missing.
 
-For larger folders, prefer `start_ingest_directory` so the host does not sit in one long-running tool call and time out. Ingest jobs run to completion inside the server; if another job is already running, new jobs are queued and start automatically (job status `queued`).
+For larger folders, prefer `start_ingest_directory` so the host does not sit in one long-running tool call and time out. Jobs run inside the server; if another job is already running, new jobs are queued and start automatically (job status `queued`).
 
 Recommended workflow for large ingests:
 
 1. Call `start_ingest_directory(path="...")`
 2. Note the returned `job_id`
-3. Poll `get_ingest_status(job_id="...")` until `status` becomes `completed` or `failed`
+3. Poll `get_ingest_status(job_id="...")` until `status` becomes `completed`, `failed`, or `cancelled`
+
+To stop a job, call `stop_ingest_directory(job_id="...")`. Queued jobs are cancelled
+immediately. A running job reports `stopping` until directory discovery or its current
+file finishes, then becomes `cancelled`; completed files remain indexed, and the next
+queued job starts. Stopping does not interrupt OCR or a write already in progress, and
+cancelled jobs do not resume automatically. Restart the backend and MCP proxy after
+upgrading so the new tool is available. A queued job cancelled before starting has no
+ingest log.
 
 `get_ingest_status` returns `progress_percent`, `processed_files`, `total_files`, `current_file`, `chunks_uploaded`, `skipped_by_type`, and recent file-level errors. That is the practical way to surface progress in the host chat: show each poll result as a lightweight status update instead of waiting on a single blocking ingest call.
 
@@ -614,6 +629,10 @@ database, Filechatter will:
 - automatically fall back to OCR for PDF pages that have no extractable text layer (scanned PDFs)
 - OCR pictures embedded inside `.docx`/`.pptx`/`.xlsx` files
 
+Image OCR includes `.tif` and `.tiff`, but only the first frame of a multi-page TIFF
+is processed. If requested image OCR is unavailable, image ingestion falls back to
+vision analysis and records `ocr_requested_but_unavailable` in the metadata.
+
 The MCP single-file and directory ingestion tools use the target database's OCR setting,
 including the inferred database when `collection_name` is `all`. Enabling OCR does not
 automatically re-index previously ingested files. Re-run ingestion to apply the new
@@ -634,7 +653,9 @@ adds its evidence metadata. Directory discovery and audit document selection rem
 different policies, so whole-directory source lists need not match.
 
 PDF extraction preserves physical page numbers, links, warnings and per-page OCR
-provenance. Warned or failed text layers are also candidates for whole-page OCR.
+provenance. PDFs in a recognized filename-and-length container are read from their
+embedded PDF payload without modifying the source; ordinary PDFs use the normal reader.
+Warned or failed text layers are also candidates for whole-page OCR.
 If the effective PDF still has incomplete text, the loader looks for a unique
 same-folder modern Office companion: `Main.pdf` can use `Main_ATT1.docx`, `.xlsx`
 or `.pptx`; a PDF attachment requires the identical Office stem. Supplemental names,
