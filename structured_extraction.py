@@ -62,6 +62,7 @@ class _PageWarnings(logging.Filter):
 
 def read_pdf_units(path: Path) -> list[dict[str, Any]]:
     from pypdf import PdfReader
+    from pypdf.generic import NullObject
 
     payload = wrapped_pdf_bytes(path)
     reader = PdfReader(io.BytesIO(payload) if payload is not None else str(path))
@@ -83,7 +84,12 @@ def read_pdf_units(path: Path) -> list[dict[str, Any]]:
         finally:
             logger.removeFilter(capture)
         unit["extraction_warnings"] = list(dict.fromkeys(capture.messages))
-        for annotation in page.get("/Annots", []):
+        annotations = page.get("/Annots")
+        if annotations is not None:
+            annotations = annotations.get_object()
+        if annotations is None or isinstance(annotations, NullObject):
+            annotations = []
+        for annotation in annotations:
             try:
                 annotation = annotation.get_object()
                 action = annotation.get("/A")

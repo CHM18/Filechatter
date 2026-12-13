@@ -523,6 +523,57 @@ class TestOCR:
         finally:
             document.close()
 
+    @pytest.mark.parametrize("indirect", [False, True])
+    @pytest.mark.parametrize("ocr_enabled", [False, True])
+    def test_pdf_with_null_annotations_preserves_text_and_links(self, tmp_path, monkeypatch, indirect, ocr_enabled):
+        import fitz
+        import io
+        from PIL import Image
+        from pypdf import PdfWriter
+        from pypdf.generic import NameObject, NullObject
+
+        original = tmp_path / "source.pdf"
+        image = io.BytesIO()
+        Image.new("RGB", (120, 120), color="white").save(image, format="PNG")
+        with fitz.open() as document:
+            page = document.new_page()
+            page.insert_text((72, 72), "First page has a digital text layer.")
+            page.insert_image(fitz.Rect(72, 100, 192, 220), stream=image.getvalue())
+            page = document.new_page()
+            page.insert_text((72, 72), "Second page has another digital text layer.")
+            page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(72, 100, 192, 120),
+                              "uri": "https://example.com/"})
+            document.save(str(original))
+        writer = PdfWriter(clone_from=str(original))
+        null = NullObject()
+        writer.pages[0][NameObject("/Annots")] = writer._add_object(null) if indirect else null
+        path = tmp_path / "statement.pdf"
+        writer.write(str(path))
+        monkeypatch.setattr(dl, "is_ocr_available", lambda: True)
+        monkeypatch.setattr(dl, "_ocr_image_bytes", lambda _data: "OCR image text")
+
+        loaded = dl.load_document(path, ocr_enabled=ocr_enabled)
+
+        assert "First page has a digital text layer." in loaded.content
+        assert "Second page has another digital text layer." in loaded.content
+        assert loaded.pdf_pages[0]["links"] == []
+        assert loaded.pdf_pages[1]["links"][0]["url"] == "https://example.com/"
+        assert ("OCR image text" in loaded.content) is ocr_enabled
+
+    def test_pdf_with_invalid_annotations_is_rejected(self, tmp_path):
+        from pypdf import PdfWriter
+        from pypdf.generic import NameObject, NumberObject
+
+        original = tmp_path / "source.pdf"
+        self._make_pdf_with_text(original, "This page has a digital text layer.")
+        writer = PdfWriter(clone_from=str(original))
+        writer.pages[0][NameObject("/Annots")] = NumberObject(5)
+        path = tmp_path / "invalid-annotations.pdf"
+        writer.write(str(path))
+
+        with pytest.raises(ValueError, match="unassessed/failed text units"):
+            dl.load_document(path)
+
     @pytest.mark.parametrize("ocr_enabled", [False, True])
     def test_wrapped_pdf_preserves_text_and_original_source(self, tmp_path, monkeypatch, ocr_enabled):
         import hashlib

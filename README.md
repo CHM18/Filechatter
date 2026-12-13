@@ -655,6 +655,7 @@ different policies, so whole-directory source lists need not match.
 PDF extraction preserves physical page numbers, links, warnings and per-page OCR
 provenance. PDFs in a recognized filename-and-length container are read from their
 embedded PDF payload without modifying the source; ordinary PDFs use the normal reader.
+Missing or explicitly null PDF annotation lists are treated as having no annotations.
 Warned or failed text layers are also candidates for whole-page OCR.
 If the effective PDF still has incomplete text, the loader looks for a unique
 same-folder modern Office companion: `Main.pdf` can use `Main_ATT1.docx`, `.xlsx`
