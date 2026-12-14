@@ -523,6 +523,178 @@ class TestOCR:
         finally:
             document.close()
 
+    @pytest.mark.parametrize("ocr_enabled", [False, True])
+    def test_blank_pdf_page_is_recorded_and_other_pages_are_kept(self, tmp_path, monkeypatch, ocr_enabled):
+        import fitz
+
+        path = tmp_path / "with-blank.pdf"
+        with fitz.open() as document:
+            page = document.new_page()
+            page.insert_text((72, 72), "First page contains a usable text layer.")
+            document.new_page()
+            page = document.new_page()
+            page.insert_text((72, 72), "Third page contains a usable text layer.")
+            document.save(str(path))
+        monkeypatch.setattr(dl, "is_ocr_available", lambda: True)
+        monkeypatch.setattr(dl, "_ocr_image_bytes", lambda _data: "")
+
+        loaded = dl.load_document(path, ocr_enabled=ocr_enabled)
+
+        assert "First page contains a usable text layer." in loaded.content
+        assert "Third page contains a usable text layer." in loaded.content
+        assert "[PDF page 2]" not in loaded.content
+        assert "[PDF page 3]" in loaded.content
+        assert loaded.pdf_pages[1]["page_status"] == "blank"
+        assert loaded.metadata["pdf_page_statuses"] == [{
+            "page": 2, "status": "blank",
+            "reason": "No PDF page objects; rendered page is uniformly white.",
+            "method": "pdf_objects_and_white_render",
+        }]
+
+    @pytest.mark.parametrize("kind", ["visible", "white_object"])
+    @pytest.mark.parametrize("ocr_enabled", [False, True])
+    def test_textless_pdf_page_with_graphics_is_indexed_as_incomplete(self, tmp_path, monkeypatch, kind, ocr_enabled):
+        import fitz
+
+        path = tmp_path / "uncertain.pdf"
+        with fitz.open() as document:
+            page = document.new_page()
+            page.insert_text((72, 72), "First page contains a usable text layer.")
+            document.new_page()
+            page = document.new_page()
+            color = (0, 0, 0) if kind == "visible" else (1, 1, 1)
+            page.draw_rect(fitz.Rect(72, 72, 80, 80), color=color, fill=color)
+            document.save(str(path))
+        monkeypatch.setattr(dl, "is_ocr_available", lambda: True)
+        monkeypatch.setattr(dl, "_ocr_image_bytes", lambda _data: "")
+
+        loaded = dl.load_document(path, ocr_enabled=ocr_enabled)
+
+        assert "First page contains a usable text layer." in loaded.content
+        assert "WARNING: Incomplete extraction; PDF pages require review: 3" in loaded.content
+        assert "[PDF page 2]" not in loaded.content
+        assert "[PDF page 3]\n[Text not detected; page requires review.]" in loaded.content
+        assert loaded.metadata["extraction_status"] == "incomplete"
+        assert loaded.metadata["pdf_review_pages"] == [3]
+        assert [page["status"] for page in loaded.metadata["pdf_page_statuses"]] == ["blank", "review_required"]
+        assert loaded.pdf_pages[2]["page_status_reason"] == "No text detected; PDF contains page objects."
+
+    def test_blank_page_assessment_failure_requires_review(self, tmp_path, monkeypatch):
+        import fitz
+
+        path = tmp_path / "unrenderable.pdf"
+        with fitz.open() as document:
+            page = document.new_page()
+            page.insert_text((72, 72), "First page contains a usable text layer.")
+            document.new_page()
+            document.save(str(path))
+
+        def fail_render(*_args, **_kwargs):
+            raise RuntimeError("render failed")
+
+        monkeypatch.setattr(fitz.Page, "get_pixmap", fail_render)
+        loaded = dl.load_document(path)
+        assert loaded.metadata["extraction_status"] == "incomplete"
+        assert "render failed" in loaded.pdf_pages[1]["page_status_reason"]
+
+    def test_pdf_with_only_unrecognized_pages_is_not_indexed(self, tmp_path, monkeypatch):
+        import fitz
+
+        path = tmp_path / "no-text.pdf"
+        with fitz.open() as document:
+            page = document.new_page()
+            page.draw_rect(fitz.Rect(72, 72, 80, 80), color=(0, 0, 0))
+            document.save(str(path))
+        monkeypatch.setattr(dl, "is_ocr_available", lambda: True)
+        monkeypatch.setattr(dl, "_ocr_image_bytes", lambda _data: "")
+
+        with pytest.raises(ValueError, match=r"No extractable text; text not detected; review required on PDF pages: 1"):
+            dl.load_document(path, ocr_enabled=True)
+
+    def test_empty_ocr_preserves_short_text_layer_and_marks_review(self, tmp_path, monkeypatch):
+        path = tmp_path / "short.pdf"
+        self._make_pdf_with_text(path, "Thin")
+        monkeypatch.setattr(dl, "is_ocr_available", lambda: True)
+        monkeypatch.setattr(dl, "_ocr_image_bytes", lambda _data: "")
+
+        loaded = dl.load_document(path, ocr_enabled=True)
+
+        assert "Thin" in loaded.content
+        assert loaded.metadata["extraction_status"] == "incomplete"
+        assert loaded.metadata["pdf_review_pages"] == [1]
+
+    def test_page_extraction_error_still_blocks_partial_indexing(self, tmp_path, monkeypatch):
+        path = tmp_path / "error.pdf"
+        self._make_pdf_with_text(path, "First page contains a usable text layer.")
+        original = dl.read_pdf_units
+
+        def damaged_reader(source):
+            units = original(source)
+            units[0]["error"] = "page extraction failed"
+            return units
+
+        monkeypatch.setattr(dl, "read_pdf_units", damaged_reader)
+        with pytest.raises(ValueError, match="unassessed/failed text units.*PDF page 1"):
+            dl.load_document(path)
+
+    @pytest.mark.parametrize("has_pdf_text", [False, True])
+    def test_blank_pages_preserve_office_fallback_rules(self, tmp_path, has_pdf_text):
+        import fitz
+        from docx import Document
+
+        path = tmp_path / "Main.pdf"
+        with fitz.open() as document:
+            if has_pdf_text:
+                page = document.new_page()
+                page.insert_text((72, 72), "This is the original PDF body.")
+            document.new_page()
+            document.save(str(path))
+        companion = Document()
+        companion.add_paragraph("Companion office body")
+        companion.save(str(tmp_path / "Main_ATT1.docx"))
+
+        loaded = dl.load_document(path)
+
+        if has_pdf_text:
+            assert "This is the original PDF body." in loaded.content
+            assert "Companion office body" not in loaded.content
+            assert loaded.metadata["pdf_page_statuses"][0]["status"] == "blank"
+        else:
+            assert "Companion office body" in loaded.content
+            assert loaded.metadata["body_fallback"]["status"] == "used"
+
+    @pytest.mark.parametrize("cover_needs_review", [False, True])
+    def test_office_fallback_marks_only_retained_review_pages(self, tmp_path, monkeypatch, cover_needs_review):
+        import fitz
+        from docx import Document
+
+        path = tmp_path / "Main.pdf"
+        with fitz.open() as document:
+            page = document.new_page()
+            page.insert_text((72, 72), "APPROVAL INFORMATION")
+            page = document.new_page()
+            page.draw_rect(fitz.Rect(72, 72, 80, 80), color=(0, 0, 0))
+            document.save(str(path))
+        companion = Document()
+        companion.add_paragraph("Companion office body")
+        companion.save(str(tmp_path / "Main_ATT1.docx"))
+        monkeypatch.setattr(dl, "is_ocr_available", lambda: True)
+        monkeypatch.setattr(dl, "_ocr_image_bytes", lambda _data: "")
+        if cover_needs_review:
+            monkeypatch.setattr(dl, "_MIN_TEXT_LAYER_CHARS", 30)
+
+        loaded = dl.load_document(path, ocr_enabled=True)
+
+        assert "Companion office body" in loaded.content
+        assert loaded.metadata["body_fallback"]["retained_pdf_pages"] == [1]
+        assert loaded.metadata["body_fallback"]["replaced_pdf_pages"] == [2]
+        assert loaded.pdf_pages[1]["page_status"] == "review_required"
+        if cover_needs_review:
+            assert loaded.metadata["extraction_status"] == "incomplete"
+            assert loaded.metadata["pdf_review_pages"] == [1]
+        else:
+            assert "extraction_status" not in loaded.metadata
+
     @pytest.mark.parametrize("indirect", [False, True])
     @pytest.mark.parametrize("ocr_enabled", [False, True])
     def test_pdf_with_null_annotations_preserves_text_and_links(self, tmp_path, monkeypatch, indirect, ocr_enabled):
@@ -649,6 +821,8 @@ class TestOCR:
         path = tmp_path / "scan.pdf"
         document = fitz.open()
         try:
+            page = document.new_page()
+            page.insert_text((72, 72), "First page contains a usable text layer.")
             document.new_page()
             document.save(str(path))
         finally:
@@ -659,7 +833,7 @@ class TestOCR:
             raise RuntimeError("language data missing")
 
         monkeypatch.setattr(dl, "_ocr_image_bytes", fail)
-        with pytest.raises(RuntimeError, match=r"OCR failed on .* page 1: language data missing"):
+        with pytest.raises(RuntimeError, match=r"OCR failed on .* page 2: language data missing"):
             dl.load_document(path, ocr_enabled=True)
 
     def test_pdf_ocr_unavailable_is_an_explicit_failure(self, tmp_path, monkeypatch):

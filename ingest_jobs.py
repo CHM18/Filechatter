@@ -306,6 +306,11 @@ class IngestJobManager:
                             force_replace=force_replace,
                         )
                         self.collections.touch(target_collection)
+                        indexed_metadata = loaded_document.metadata
+                        if result["skipped_outdated_documents"]:
+                            indexed_metadata = target_store.get_chunks(
+                                str(loaded_document.metadata["source"]), limit=1
+                            )[0]["metadata"]
                     elapsed = time() - file_start
                     with self._lock:
                         job.succeeded_files += 1
@@ -316,6 +321,13 @@ class IngestJobManager:
                         f"OK: {file_path} -> {result['documents_uploaded']} docs, "
                         f"{result['chunks_uploaded']} chunks ({elapsed:.2f}s)"
                     )
+                    blank_pages = [str(page["page"]) for page in indexed_metadata.get("pdf_page_statuses", [])
+                                   if page["status"] == "blank"]
+                    if blank_pages:
+                        message += f" | blank PDF pages: {', '.join(blank_pages)} (conservative visual assessment)"
+                    review_pages = indexed_metadata.get("pdf_review_pages", [])
+                    if review_pages:
+                        message += f" | INCOMPLETE: PDF pages requiring review: {', '.join(map(str, review_pages))}"
                     with open(log_path, "a", encoding="utf-8") as fh:
                         fh.write(f"[{index + 1}/{len(files)}] {message}\n")
                     self._append_collection_log(target_collection, job.log_stamp, message)

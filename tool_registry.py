@@ -375,7 +375,14 @@ def ingest_file(path: str, collection_name: str = "all") -> dict[str, Any]:
     with manager.write_lock(target_collection):
         result = store.add_documents([loaded_document.content], [loaded_document.metadata])
         manager.touch(target_collection)
-    return {**result, "collection_name": target_collection}
+        indexed_metadata = loaded_document.metadata
+        if result["skipped_outdated_documents"]:
+            indexed_metadata = store.get_chunks(str(loaded_document.metadata["source"]), limit=1)[0]["metadata"]
+    response = {**result, "collection_name": target_collection}
+    if indexed_metadata.get("extraction_status") == "incomplete":
+        response["extraction_status"] = "incomplete"
+        response["pdf_review_pages"] = indexed_metadata["pdf_review_pages"]
+    return response
 
 
 def start_ingest_directory(path: str, recursive: bool = True, collection_name: str = "all") -> dict[str, Any]:

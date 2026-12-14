@@ -282,6 +282,50 @@ def _read_pdf_with_ocr(path: Path, text_pages: list[str]) -> tuple[str, dict[str
     return "\n\n".join(parts), metadata
 
 
+def _classify_empty_pdf_pages(path: Path, pages: list[dict[str, Any]]) -> None:
+    candidates = [page for page in pages if not page["text"].strip()]
+    if not candidates:
+        return
+    for page in candidates:
+        page["page_status"] = "review_required"
+        page["page_status_reason"] = "No text detected; page requires review."
+    try:
+        import fitz
+
+        payload = wrapped_pdf_bytes(path)
+        with (fitz.open(stream=payload, filetype="pdf") if payload is not None
+              else fitz.open(str(path))) as document:
+            if len(document) != len(pages):
+                raise ValueError(f"PDF page count mismatch: {len(pages)} extracted, {len(document)} rendered")
+            for unit in candidates:
+                if (unit.get("error") or unit.get("extraction_warnings")
+                        or unit.get("original_text", "").strip()):
+                    continue
+                page = document[unit["page"] - 1]
+                if (page.get_bboxlog() or page.get_images(full=True) or page.get_links()
+                        or any(page.annots() or ()) or any(page.widgets() or ())):
+                    unit["page_status_reason"] = "No text detected; PDF contains page objects."
+                    continue
+                long_side = max(page.rect.width, page.rect.height)
+                if long_side <= 0:
+                    raise ValueError(f"Invalid dimensions for PDF page {unit['page']}")
+                scale = min(150 / 72, _MAX_OCR_IMAGE_DIMENSION_PX / long_side)
+                pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB,
+                                         alpha=False, annots=True)
+                pixels = pixmap.samples
+                if pixels and pixels.count(255) == len(pixels):
+                    unit["page_status"] = "blank"
+                    unit["page_status_reason"] = "No PDF page objects; rendered page is uniformly white."
+                    unit["page_status_method"] = "pdf_objects_and_white_render"
+                else:
+                    unit["page_status_reason"] = "No text detected; rendered page is not uniformly white."
+    except Exception as exc:
+        logger.warning("Cannot assess empty PDF pages in %s: %s", path, exc)
+        for unit in candidates:
+            if unit["page_status"] != "blank":
+                unit["page_status_reason"] = f"Page assessment failed; review required: {exc}"
+
+
 def _read_docx(path: Path, ocr_enabled: bool = False) -> tuple[str, dict[str, Any]]:
     try:
         from docx import Document as DocxDocument
@@ -1172,7 +1216,12 @@ def load_document(path: Path, *, ocr_enabled: bool = False) -> LoadedDocument:
                     unit["original_extraction_warnings"] = unit.pop("extraction_warnings", [])
                     if unit.get("error") and not unit["error"].startswith("Hyperlink extraction failed"):
                         unit["original_error"] = unit.pop("error")
+                elif result["extraction_method"] == "ocr" and unit.get("original_text", "").strip():
+                    unit["text"] = unit["original_text"]
+                    unit["page_status"] = "review_required"
+                    unit["page_status_reason"] = "OCR found no text; original text layer retained for review."
             extra_metadata.update(ocr_metadata)
+        _classify_empty_pdf_pages(resolved_path, units)
         # Preserve physical PDF evidence separately from an Office replacement body.
         pdf_pages = [dict(page) for page in units]
         units, fallback, dependencies = replace_pdf_body(resolved_path, units)
@@ -1180,13 +1229,39 @@ def load_document(path: Path, *, ocr_enabled: bool = False) -> LoadedDocument:
             extra_metadata["body_fallback"] = fallback
             extra_metadata["extraction_method"] = "pypdf_cover_office_body"
         extra_metadata.setdefault("extraction_method", "pypdf_layout")
-        failed = [unit for unit in units if unit.get("error") or not unit["text"].strip()]
+        failed = [unit for unit in units if unit.get("error")
+                  or (not unit["text"].strip() and unit.get("page_status") not in {"blank", "review_required"})]
+        blank_pages = [str(page["page"]) for page in pdf_pages if page.get("page_status") == "blank"]
+        review_pages = [str(unit["page"]) for unit in units if unit.get("page_status") == "review_required"]
         if not units or failed:
-            locations = ", ".join(str(unit.get("source_location") or f"PDF page {unit['page']}")
-                                  for unit in failed)
+            locations = ", ".join(
+                str(unit.get("source_location") or f"PDF page {unit['page']}")
+                + (f" (text not detected: review required; {unit['page_status_reason']})"
+                   if unit.get("page_status") == "review_required" else "")
+                for unit in failed)
             if not units and extra_metadata.get("pdf_extraction_error"):
                 locations = extra_metadata["pdf_extraction_error"]
+            if blank_pages:
+                locations += f"; blank PDF pages: {', '.join(blank_pages)}"
             raise ValueError(f"Document contains unassessed/failed text units: {resolved_path}: {locations}")
+        if not any(unit["text"].strip() for unit in units):
+            details = []
+            if blank_pages:
+                details.append(f"blank PDF pages: {', '.join(blank_pages)}")
+            if review_pages:
+                details.append(f"text not detected; review required on PDF pages: {', '.join(review_pages)}")
+            raise ValueError(f"Document contains unassessed/failed text units: {resolved_path}: "
+                             f"No extractable text; {'; '.join(details)}")
+        page_statuses = [
+            {"page": page["page"], "status": page["page_status"], "reason": page["page_status_reason"],
+             **({"method": page["page_status_method"]} if page.get("page_status_method") else {})}
+            for page in pdf_pages if page.get("page_status")
+        ]
+        if page_statuses:
+            extra_metadata["pdf_page_statuses"] = page_statuses
+        if review_pages:
+            extra_metadata["extraction_status"] = "incomplete"
+            extra_metadata["pdf_review_pages"] = [int(page) for page in review_pages]
         extra_metadata["extraction_warnings"] = [
             {"page": unit.get("page"), "message": warning}
             for unit in pdf_pages for warning in unit.get("extraction_warnings", [])
@@ -1195,7 +1270,10 @@ def load_document(path: Path, *, ocr_enabled: bool = False) -> LoadedDocument:
         content = (
             f"Source file: {resolved_path.name}\n"
             f"Source folder: {resolved_path.parent.name}\n"
-            f"Full path: {resolved_path}\n\n"
+            f"Full path: {resolved_path}\n"
+            + (f"WARNING: Incomplete extraction; PDF pages require review: {', '.join(review_pages)}.\n"
+               if review_pages else "")
+            + "\n"
             f"{body.strip()}"
         ).strip()
     elif extension in (".docx", ".xlsx", ".pptx"):
@@ -1253,8 +1331,13 @@ def load_document(path: Path, *, ocr_enabled: bool = False) -> LoadedDocument:
             "dependencies": dependencies,
             "ocr_command": str(getattr(config, "OCR_TESSERACT_CMD", "") or "") if ocr_enabled else None,
         }
+        if extension == ".pdf":
+            settings["pdf_blank_page_policy"] = "pdf_objects_and_uniform_white_render_v1"
+            settings["pdf_review_page_policy"] = "partial_index_with_warning_v1"
         packages = {".pdf": "pypdf", ".docx": "python-docx", ".xlsx": "openpyxl", ".pptx": "python-pptx"}
         used_packages = {packages[extension]} if extension in packages else {"Pillow"}
+        if extension == ".pdf":
+            used_packages.add("pymupdf")
         used_packages.update(packages[Path(item["path"]).suffix.lower()] for item in dependencies)
         if use_ocr:
             used_packages.update({"pytesseract", "Pillow"})

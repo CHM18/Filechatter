@@ -283,6 +283,93 @@ class TestIngestFile:
 
 
 class TestDirectoryIngest:
+    @pytest.mark.parametrize("indexed_incomplete", [False, True])
+    def test_outdated_pdf_reports_indexed_status(self, data_env, tmp_path, indexed_incomplete):
+        import os
+        import fitz
+
+        source_dir = tmp_path / "docs"
+        source_dir.mkdir()
+        source = source_dir / "record.pdf"
+
+        def write_pdf(incomplete):
+            with fitz.open() as document:
+                page = document.new_page()
+                page.insert_text((72, 72), "First page contains a usable text layer.")
+                if incomplete:
+                    page = document.new_page()
+                    page.draw_rect(fitz.Rect(72, 72, 80, 80), color=(0, 0, 0))
+                document.save(str(source))
+
+        write_pdf(indexed_incomplete)
+        for collection in ("single", "directory"):
+            tool_registry.ingest_file(str(source), collection)
+        indexed_mtime = source.stat().st_mtime
+        write_pdf(not indexed_incomplete)
+        os.utime(source, (indexed_mtime - 60, indexed_mtime - 60))
+
+        result = tool_registry.ingest_file(str(source), "single")
+        job = tool_registry.start_ingest_directory(str(source_dir), collection_name="directory")
+        status = wait_for_job(job["job_id"])
+        log = tool_registry.get_ingest_log(job["job_id"])["log"]
+
+        assert result["skipped_outdated_documents"] == 1
+        assert (result.get("extraction_status") == "incomplete") == indexed_incomplete
+        assert status["documents_uploaded"] == 0
+        assert ("INCOMPLETE: PDF pages requiring review: 2" in log) == indexed_incomplete
+
+    def test_partial_pdf_is_marked_in_ingest_log_and_retrieval(self, data_env, tmp_path):
+        import fitz
+
+        source_dir = tmp_path / "docs"
+        source_dir.mkdir()
+        source = source_dir / "incomplete.pdf"
+        with fitz.open() as document:
+            page = document.new_page()
+            page.insert_text((72, 72), "First page contains a usable text layer.")
+            page = document.new_page()
+            page.draw_rect(fitz.Rect(72, 72, 80, 80), color=(0, 0, 0))
+            document.save(str(source))
+
+        job = tool_registry.start_ingest_directory(str(source_dir), collection_name="test")
+        status = wait_for_job(job["job_id"])
+        assert status["succeeded_files"] == 1
+        assert "INCOMPLETE: PDF pages requiring review: 2" in tool_registry.get_ingest_log(job["job_id"])["log"]
+        chunks = tool_registry.read_document(str(source.resolve()), "test")["chunks"]
+        assert chunks[0]["metadata"]["extraction_status"] == "incomplete"
+        assert chunks[0]["metadata"]["pdf_review_pages"] == [2]
+        assert "WARNING: Incomplete extraction" in chunks[0]["content"]
+        hits = tool_registry.search_documents("usable text layer", "test")
+        assert hits
+        assert hits[0]["metadata"]["extraction_status"] == "incomplete"
+        assert hits[0]["metadata"]["pdf_review_pages"] == [2]
+
+        result = tool_registry.ingest_file(str(source), "single")
+        assert result["extraction_status"] == "incomplete"
+        assert result["pdf_review_pages"] == [2]
+
+    def test_directory_ingest_logs_and_persists_blank_page_status(self, data_env, tmp_path):
+        import fitz
+
+        source_dir = tmp_path / "docs"
+        source_dir.mkdir()
+        source = source_dir / "with-blank.pdf"
+        with fitz.open() as document:
+            page = document.new_page()
+            page.insert_text((72, 72), "First page contains a usable text layer.")
+            document.new_page()
+            document.save(str(source))
+
+        job = tool_registry.start_ingest_directory(str(source_dir), collection_name="test")
+        status = wait_for_job(job["job_id"])
+
+        assert status["status"] == "completed"
+        assert status["succeeded_files"] == 1
+        assert "blank PDF pages: 2" in tool_registry.get_ingest_log(job["job_id"])["log"]
+        chunks = runtime.collections().get_store("test").get_chunks(str(source.resolve()))
+        assert chunks[0]["metadata"]["pdf_page_statuses"][0]["status"] == "blank"
+        assert chunks[0]["metadata"]["pdf_page_statuses"][0]["page"] == 2
+
     def test_stop_running_and_queued_jobs_preserves_completed_file_and_runs_next(self, data_env, tmp_path, monkeypatch):
         source_dir = tmp_path / "source"
         source_dir.mkdir()

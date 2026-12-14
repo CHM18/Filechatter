@@ -641,8 +641,18 @@ settings; a changed fingerprint replaces an existing source even when the file t
 is unchanged. Older-timestamped sources remain protected against replacement. Other
 formats continue to use their existing skip rules. For PDFs and modern Office files,
 unavailable requested OCR or a failed OCR page/image is reported as an ingestion error
-rather than indexing partial output. PDFs with remaining empty/failed text units and
-Office files without body text are rejected instead of indexing a source header alone.
+rather than indexing partial output. A PDF page without detected text is conservatively
+classified as blank only if no PDF page objects are detected and its rendered pixels
+are uniformly white; its page number, status and assessment method are retained in
+`pdf_page_statuses` and the ingest log. Other textless pages are reported as
+`review_required`: if other pages contain text, those pages are indexed with their
+physical page numbers and a warning that extraction is incomplete. The indexed chunk
+metadata includes `extraction_status: incomplete` and `pdf_review_pages`; these are
+available in search/read results and single-file ingestion responses, and the directory
+ingest log lists the pages requiring review. An empty OCR result on a short existing
+text layer retains that text but marks the page for review. Actual extraction or OCR
+failures still block ingestion; PDFs without any extractable text and Office files
+without body text are rejected instead of indexing a source header alone.
 
 ### Shared extraction and Office body fallback
 
@@ -655,7 +665,7 @@ different policies, so whole-directory source lists need not match.
 PDF extraction preserves physical page numbers, links, warnings and per-page OCR
 provenance. PDFs in a recognized filename-and-length container are read from their
 embedded PDF payload without modifying the source; ordinary PDFs use the normal reader.
-Missing or explicitly null PDF annotation lists are treated as having no annotations.
+74dd8318-ab05-4eaf-8398-5bc66f94b5fbMissing or explicitly null PDF annotation lists are treated as having no annotations.
 Warned or failed text layers are also candidates for whole-page OCR.
 If the effective PDF still has incomplete text, the loader looks for a unique
 same-folder modern Office companion: `Main.pdf` can use `Main_ATT1.docx`, `.xlsx`
@@ -668,9 +678,17 @@ pages. Office units retain their paragraph/table, worksheet/row or slide/shape
 locations, never invented PDF page numbers. This fallback is text-only: images and
 embedded objects are not interpreted, and encountered PowerPoint charts block it.
 Filename association is not proof of equivalent documents. Unreadable retained
-covers still block ingestion; successful but empty OCR is not proof of a blank page.
+cover extraction errors still block ingestion; a retained cover page requiring review
+marks the result incomplete. A review page replaced by a successful Office fallback does
+not mark the effective result incomplete. Successful but empty OCR alone is not proof of a blank page.
 Nonempty PDF text with extraction warnings remains reviewable evidence, not a
 completeness certification.
+
+The blank-page test is conservative, not proof: small or hidden content may be missed,
+and scanned blank pages with noise or image objects require review. Entirely blank PDFs
+are not indexed unless an eligible Office companion provides a body. The PDF extraction
+fingerprint includes the blank-page and review-page policies and PyMuPDF version, so existing PDFs may
+be re-indexed when ingestion is retried after this update.
 
 `POST /documents/extract` returns canonical `content`, indexing `metadata`, effective
 `units`, physical `pdf_pages` and companion `dependencies`, without writing the index.

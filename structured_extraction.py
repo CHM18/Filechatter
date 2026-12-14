@@ -78,7 +78,8 @@ def read_pdf_units(path: Path) -> list[dict[str, Any]]:
         capture = _PageWarnings()
         logger.addFilter(capture)
         try:
-            unit["text"] = page.extract_text(extraction_mode="layout") or ""
+            if "/Contents" in page:
+                unit["text"] = page.extract_text(extraction_mode="layout") or ""
         except Exception as exc:
             unit["error"] = str(exc)
         finally:
@@ -122,8 +123,11 @@ def cover_pages(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def needs_fallback(units: list[dict[str, Any]]) -> bool:
-    return not units or any(unit.get("error") or unit.get("extraction_warnings")
-                            or not unit["text"].strip() for unit in units)
+    return (not any(unit["text"].strip() for unit in units)
+            or any(unit.get("error") or unit.get("extraction_warnings")
+                   or unit.get("page_status") == "review_required"
+                   or (not unit["text"].strip() and unit.get("page_status") != "blank")
+                   for unit in units))
 
 
 def companion_paths(path: Path) -> list[Path]:
@@ -241,4 +245,6 @@ def replace_pdf_body(path: Path, pages: list[dict[str, Any]]) -> tuple[
 def render_units(units: list[dict[str, Any]]) -> str:
     return "\n\n".join(
         f"[{unit['source_location']}]\n{unit['text']}" if unit.get("source_location") else
-        f"[PDF page {unit['page']}]\n{unit['text']}" for unit in units)
+        f"[PDF page {unit['page']}]\n{unit['text'] or '[Text not detected; page requires review.]'}"
+        for unit in units
+        if unit.get("page_status") != "blank")
