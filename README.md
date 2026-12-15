@@ -665,6 +665,10 @@ different policies, so whole-directory source lists need not match.
 PDF extraction preserves physical page numbers, links, warnings and per-page OCR
 provenance. PDFs in a recognized filename-and-length container are read from their
 embedded PDF payload without modifying the source; ordinary PDFs use the normal reader.
+If `startxref` cannot be read because a recognized malformed `txref` trailer fragment
+follows a complete PDF revision, Filechatter retries that revision in memory. It logs
+the recovery and records `pdf_recovery` in the indexing metadata; the source is unchanged.
+Other malformed trailers and invalid container headers are not silently discarded.
 74dd8318-ab05-4eaf-8398-5bc66f94b5fbMissing or explicitly null PDF annotation lists are treated as having no annotations.
 Warned or failed text layers are also candidates for whole-page OCR.
 If the effective PDF still has incomplete text, the loader looks for a unique

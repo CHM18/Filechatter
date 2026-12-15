@@ -62,10 +62,28 @@ class _PageWarnings(logging.Filter):
 
 def read_pdf_units(path: Path) -> list[dict[str, Any]]:
     from pypdf import PdfReader
+    from pypdf.errors import PdfReadError
     from pypdf.generic import NullObject
 
     payload = wrapped_pdf_bytes(path)
-    reader = PdfReader(io.BytesIO(payload) if payload is not None else str(path))
+    recovery = None
+    try:
+        reader = PdfReader(io.BytesIO(payload) if payload is not None else str(path))
+    except PdfReadError as exc:
+        if str(exc) != "startxref not found":
+            raise
+        data = payload if payload is not None else path.read_bytes()
+        match = re.search(
+            rb"(?:^|[\r\n])startxref[ \t]*\r?\n[ \t]*[0-9]+[ \t]*\r?\n"
+            rb"%%EOF[ \t]*\r?\n(?P<suffix>txref[ \t]*\r?\n[ \t]*[0-9]+[ \t]*\r?\n"
+            rb"%%EOF[ \t\r\n]*)\Z",
+            data,
+        )
+        if not match:
+            raise
+        reader = PdfReader(io.BytesIO(data[:match.start("suffix")]))
+        recovery = "trailing_invalid_xref_fragment"
+        logging.getLogger(__name__).warning("Recovered PDF with a trailing invalid xref fragment: %s", path)
     if reader.is_encrypted and not reader.decrypt(""):
         raise ValueError(f"Encrypted PDF requires a password: {path}")
     units = []
@@ -74,6 +92,8 @@ def read_pdf_units(path: Path) -> list[dict[str, Any]]:
             "page": number, "source_path": str(path), "text": "", "links": [],
             "extraction_method": "pypdf_layout",
         }
+        if recovery:
+            unit["pdf_recovery"] = recovery
         logger = logging.getLogger("pypdf._text_extraction._layout_mode._fixed_width_page")
         capture = _PageWarnings()
         logger.addFilter(capture)

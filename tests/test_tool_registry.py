@@ -58,6 +58,23 @@ class TestRegistry:
 
 
 class TestIngestFile:
+    def test_recovered_pdf_keeps_recovery_metadata_in_index(self, data_env, tmp_path):
+        import fitz
+
+        source = tmp_path / "recovered.pdf"
+        with fitz.open() as document:
+            page = document.new_page()
+            page.insert_text((72, 72), "This page contains a usable text layer.")
+            document.save(str(source))
+        source.write_bytes(source.read_bytes() + b"txref\r\n123\r\n%%EOF\r\n")
+
+        result = tool_registry.ingest_file(str(source), "recovered")
+
+        assert result["documents_uploaded"] == 1
+        chunks = tool_registry.read_document(str(source.resolve()), "recovered")["chunks"]
+        assert "This page contains a usable text layer." in chunks[0]["content"]
+        assert chunks[0]["metadata"]["pdf_recovery"] == "trailing_invalid_xref_fragment"
+
     @pytest.mark.parametrize("method", ["file", "directory"])
     def test_changing_image_ocr_setting_reindexes_both_ways(self, data_env, tmp_path, monkeypatch, method):
         source_dir = tmp_path / "source"

@@ -763,6 +763,56 @@ class TestOCR:
         assert loaded.metadata["source_sha256"] == hashlib.sha256(wrapped).hexdigest()
         assert path.read_bytes() == wrapped
 
+    @pytest.mark.parametrize("ocr_enabled", [False, True])
+    @pytest.mark.parametrize("wrapped", [False, True])
+    def test_pdf_with_trailing_broken_xref_fragment_is_recovered(self, tmp_path, monkeypatch, ocr_enabled, wrapped):
+        import fitz
+
+        path = tmp_path / "trailing-fragment.pdf"
+        with fitz.open() as document:
+            for text in ("First page has a usable text layer.", "Second page has a usable text layer."):
+                page = document.new_page()
+                page.insert_text((72, 72), text)
+            document.save(str(path))
+        damaged = path.read_bytes() + b"txref\r\n148584\r\n%%EOF\r\n"
+        if wrapped:
+            damaged = wrap_pdf(damaged)
+        path.write_bytes(damaged)
+        monkeypatch.setattr(dl, "is_ocr_available", lambda: True)
+        monkeypatch.setattr(dl, "_ocr_image_bytes", lambda _data: "")
+
+        loaded = dl.load_document(path, ocr_enabled=ocr_enabled)
+
+        assert "First page has a usable text layer." in loaded.content
+        assert "Second page has a usable text layer." in loaded.content
+        assert loaded.metadata["pdf_recovery"] == "trailing_invalid_xref_fragment"
+        assert path.read_bytes() == damaged
+
+    def test_pdf_recovery_retains_last_valid_incremental_revision(self, tmp_path):
+        import fitz
+
+        path = tmp_path / "incremental.pdf"
+        self._make_pdf_with_text(path, "Original page contains a usable text layer.")
+        with fitz.open(str(path)) as document:
+            page = document.new_page()
+            page.insert_text((72, 72), "Added page contains a usable text layer.")
+            document.saveIncr()
+        path.write_bytes(path.read_bytes() + b"txref\r\n123\r\n%%EOF\r\n")
+
+        loaded = dl.load_document(path)
+        assert "Original page contains a usable text layer." in loaded.content
+        assert "Added page contains a usable text layer." in loaded.content
+        assert len(loaded.pdf_pages) == 2
+        assert loaded.metadata["pdf_recovery"] == "trailing_invalid_xref_fragment"
+
+    def test_unrecognized_trailing_pdf_damage_is_not_silently_discarded(self, tmp_path):
+        path = tmp_path / "unknown-fragment.pdf"
+        self._make_pdf_with_text(path, "First page contains a usable text layer.")
+        path.write_bytes(path.read_bytes() + b"unrecognized\r\n123\r\n%%EOF\r\n")
+
+        with pytest.raises(ValueError, match="startxref not found"):
+            dl.load_document(path)
+
     def test_wrapped_scanned_pdf_uses_ocr(self, tmp_path, monkeypatch):
         import fitz
 

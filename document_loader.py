@@ -1224,6 +1224,8 @@ def load_document(path: Path, *, ocr_enabled: bool = False) -> LoadedDocument:
         _classify_empty_pdf_pages(resolved_path, units)
         # Preserve physical PDF evidence separately from an Office replacement body.
         pdf_pages = [dict(page) for page in units]
+        if pdf_pages and pdf_pages[0].get("pdf_recovery"):
+            extra_metadata["pdf_recovery"] = pdf_pages[0]["pdf_recovery"]
         units, fallback, dependencies = replace_pdf_body(resolved_path, units)
         if fallback:
             extra_metadata["body_fallback"] = fallback
@@ -1334,6 +1336,8 @@ def load_document(path: Path, *, ocr_enabled: bool = False) -> LoadedDocument:
         if extension == ".pdf":
             settings["pdf_blank_page_policy"] = "pdf_objects_and_uniform_white_render_v1"
             settings["pdf_review_page_policy"] = "partial_index_with_warning_v1"
+            if metadata.get("pdf_recovery"):
+                settings["pdf_recovery"] = metadata["pdf_recovery"]
         packages = {".pdf": "pypdf", ".docx": "python-docx", ".xlsx": "openpyxl", ".pptx": "python-pptx"}
         used_packages = {packages[extension]} if extension in packages else {"Pillow"}
         if extension == ".pdf":
